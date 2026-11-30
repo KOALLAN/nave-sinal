@@ -22,13 +22,19 @@
 	// sinalização própria (sinal.js): um Durable Object por sala, com hibernação
 	"durable_objects": { "bindings": [{ "name": "SINAL", "class_name": "SalaSinal" }] },
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SalaSinal"] }],
+	// o bilhete da sinalização é conferido com a chave dos selos do estúdio (KV do nave-studio, só leitura)
+	"kv_namespaces": [{ "binding": "DADOS", "id": "<id do KV do estúdio>" }],
+	"vars": { "EXIGIR_BILHETE": "1" },
 	"env": {
 		"teste": {
 			"name": "nave-video-teste",
 			"workers_dev": true,
 			"routes": [],
 			"durable_objects": { "bindings": [{ "name": "SINAL", "class_name": "SalaSinal" }] },
-			"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SalaSinal"] }]
+			"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SalaSinal"] }],
+			// teste: os bilhetes vêm do estúdio local (outra chave); confere só formato e validade
+			"kv_namespaces": [],
+			"vars": { "EXIGIR_BILHETE": "0" }
 		}
 	}
 }
