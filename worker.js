@@ -5,10 +5,13 @@
 export { SalaSinal } from "./sinal.js";
 
 var SITE = "https://www.estudiosnave.com.br/";
-var PODE_EMBUTIR = "'self' https://podcast.estudiosnave.com.br http://localhost:8787 http://127.0.0.1:8787";
+// só o estúdio pode abrir o vídeo dentro dele; o estúdio local (localhost) só no endereço de teste
+var PODE_EMBUTIR = "'self' https://podcast.estudiosnave.com.br";
+var PODE_EMBUTIR_TESTE = PODE_EMBUTIR + " http://localhost:8787 http://127.0.0.1:8787";
 
 // ---------- bilhete da sinalização ----------
-// "<sala>.<expira em ms>.<assinatura>", selado pelo estúdio (worker/util.js selar, finalidade
+// "<sala>.<papel>.<expira em ms>.<assinatura>" (papel: d = painel que dirige, o = OBS,
+// c-<streamID> = convidado), selado pelo estúdio (worker/util.js selar, finalidade
 // "sinal:") com a chave HMAC que o estúdio guarda no KV (config:chave). Este worker só lê a
 // chave para conferir. No endereço de teste (EXIGIR_BILHETE diferente de "1") o bilhete vem do
 // estúdio local, com outra chave: confere só o formato e a validade.
@@ -50,12 +53,14 @@ async function salaDoBilhete(env, bilhete) {
 	if (ultimo < 0 || penultimo < 0 || !(Number(base.slice(penultimo + 1)) > Date.now())) {
 		return null;
 	}
-	var sala = base.slice(0, penultimo);
-	if (!/^nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}$/.test(sala)) {
+	var corpo = base.slice(0, penultimo);
+	var m = corpo.match(/^(nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}).(d|o|c-nave[a-z0-9]{2,30})$/);
+	if (!m) {
 		return null;
 	}
+	var quem = { sala: m[1], papel: m[2] };
 	if (env.EXIGIR_BILHETE !== "1") {
-		return sala;
+		return quem;
 	}
 	var chave = await chaveSelos(env);
 	if (!chave) {
@@ -63,7 +68,7 @@ async function salaDoBilhete(env, bilhete) {
 	}
 	try {
 		var ok = await crypto.subtle.verify("HMAC", chave, bytesB64url(bilhete.slice(ultimo + 1)), new TextEncoder().encode("sinal:" + base));
-		return ok ? sala : null;
+		return ok ? quem : null;
 	} catch (e) {
 		return null;
 	}
@@ -81,11 +86,14 @@ export default {
 			if (req.headers.get("Upgrade") !== "websocket") {
 				return new Response("NaveCast", { status: 426 });
 			}
-			var sala = await salaDoBilhete(env, url.pathname.slice(7));
-			if (!sala) {
+			var quem = await salaDoBilhete(env, url.pathname.slice(7));
+			if (!quem) {
 				return new Response("Bilhete inválido ou vencido", { status: 403 });
 			}
-			return env.SINAL.get(env.SINAL.idFromName(sala)).fetch(req);
+			// o papel vem do bilhete conferido; o que o navegador mandar nesse cabeçalho é trocado
+			var h = new Headers(req.headers);
+			h.set("X-Nave-Papel", quem.papel);
+			return env.SINAL.get(env.SINAL.idFromName(quem.sala)).fetch(new Request(req.url, { method: req.method, headers: h }));
 		}
 		// navegação direta (barra de endereço, link, nova aba): não mostra nada daqui
 		if (req.headers.get("Sec-Fetch-Dest") === "document") {
@@ -97,7 +105,8 @@ export default {
 			return resp;
 		}
 		var h = new Headers(resp.headers);
-		h.set("Content-Security-Policy", "frame-ancestors " + PODE_EMBUTIR);
+		h.set("Content-Security-Policy", "frame-ancestors " + (env.EXIGIR_BILHETE === "1" ? PODE_EMBUTIR : PODE_EMBUTIR_TESTE));
+		h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
 		h.set("X-Content-Type-Options", "nosniff");
 		h.set("Referrer-Policy", "no-referrer");
 		h.set("X-Robots-Tag", "noindex, nofollow");

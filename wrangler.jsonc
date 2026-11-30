@@ -15,7 +15,7 @@
 		"binding": "ASSETS",
 		"run_worker_first": true
 	},
-	"workers_dev": true,
+	"workers_dev": false,
 	"preview_urls": false,
 	// endereço oficial (o salt das salas é o endereço: trocar só fora de live)
 	"routes": [{ "pattern": "video.estudiosnave.com.br", "custom_domain": true }],

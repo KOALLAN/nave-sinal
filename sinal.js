@@ -10,11 +10,26 @@
 //
 // Usa a hibernação de WebSockets da Cloudflare: com a sala parada, o objeto dorme e não custa.
 // Por isso nada fica só na memória: tudo de cada conexão vive no "anexo" do próprio socket
-// (u = id dado pelo servidor, s = streamID publicado, r = sala, d = diretor, w = streams esperados).
+// (u = id dado pelo servidor, s = streamID publicado, r = sala, d = diretor, w = streams esperados,
+// p = papel do bilhete: "d" painel que dirige, "o" OBS, "c-<streamID>" convidado).
+// Regras do papel: só "d" vira diretor (claim) e move pessoas (migrate); o OBS não publica; o
+// convidado só publica o streamID do passe dele (com o sufixo de 6 do NaveCast, se vier).
 
 var LIMITE_CONEXOES = 60; // por sala do estúdio (convidados, diretor, OBS, prévias, co-diretores)
 var LIMITE_MENSAGEM = 64 * 1024; // um SDP grande tem ~15 KB
 var LIMITE_ID = 200;
+
+// quem pode publicar qual streamID (o papel vem do bilhete)
+function podePublicar(papel, streamID) {
+	if (papel === "d") {
+		return true;
+	}
+	if (!papel || papel.indexOf("c-") !== 0) {
+		return false; // OBS ("o") só assiste
+	}
+	var sid = papel.slice(2);
+	return streamID === sid || (streamID.indexOf(sid) === 0 && /^[A-Za-z0-9]{6}$/.test(streamID.slice(sid.length)));
+}
 
 function lerId(v) {
 	return typeof v === "string" ? v.trim().slice(0, LIMITE_ID) : "";
@@ -34,7 +49,8 @@ export class SalaSinal {
 		}
 		var par = new WebSocketPair();
 		this.ctx.acceptWebSocket(par[1]);
-		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [] });
+		var papel = req.headers.get("X-Nave-Papel") || "o";
+		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [], p: papel });
 		return new Response(null, { status: 101, webSocket: par[0] });
 	}
 
@@ -171,6 +187,10 @@ export class SalaSinal {
 			if (!meu) {
 				return;
 			}
+			if (!podePublicar(eu.p, meu)) {
+				this.enviar(ws, { request: "alert", message: "Stream ID not allowed." });
+				return;
+			}
 			if (eu.s && eu.s !== meu) {
 				this.enviar(ws, { request: "alert", message: "Stream ID cannot change on an existing connection." });
 				return;
@@ -208,7 +228,7 @@ export class SalaSinal {
 			var diretor = this.diretorDa(sala);
 			var resposta = { request: "listing", list: [] };
 			var souDiretor = false;
-			if (msg.claim) {
+			if (msg.claim && eu.p === "d") {
 				if (!diretor) {
 					souDiretor = true;
 					resposta.claim = true;
@@ -247,7 +267,7 @@ export class SalaSinal {
 		if (msg.request === "migrate") {
 			var alvoId = lerId(msg.target);
 			var destino = lerId(msg.roomid).toLowerCase();
-			if (!alvoId || !destino || !eu.r || !eu.d || alvoId === eu.u) {
+			if (!alvoId || !destino || !eu.r || !eu.d || eu.p !== "d" || alvoId === eu.u) {
 				return;
 			}
 			var alvoWs = this.porUuid(alvoId);
