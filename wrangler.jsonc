@@ -1,0 +1,34 @@
+{
+	// Nossa cópia do VDO.Ninja (fork KOALLAN/nave-video-core, sem modificações) na Cloudflare.
+	// Arquivos estáticos + um porteiro (worker.js): só abre dentro do estúdio.
+	// Publicar:  npm run video:teste      (endereço de teste, para conferir uma versão nova)
+	//            npm run video:producao   (o que o estúdio usa de verdade)
+	// A pasta dist/ é montada por ferramentas/publicar-video.mjs a partir do commit do fork.
+	"$schema": "../node_modules/wrangler/config-schema.json",
+	"name": "nave-video",
+	"compatibility_date": "2026-11-01",
+	"main": "./worker.js",
+	"assets": {
+		"directory": "./dist",
+		"html_handling": "auto-trailing-slash",
+		"not_found_handling": "none",
+		"binding": "ASSETS",
+		"run_worker_first": true
+	},
+	"workers_dev": true,
+	"preview_urls": false,
+	// endereço oficial (o salt das salas é o endereço: trocar só fora de live)
+	"routes": [{ "pattern": "video.estudiosnave.com.br", "custom_domain": true }],
+	// sinalização própria (sinal.js): um Durable Object por sala, com hibernação
+	"durable_objects": { "bindings": [{ "name": "SINAL", "class_name": "SalaSinal" }] },
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SalaSinal"] }],
+	"env": {
+		"teste": {
+			"name": "nave-video-teste",
+			"workers_dev": true,
+			"routes": [],
+			"durable_objects": { "bindings": [{ "name": "SINAL", "class_name": "SalaSinal" }] },
+			"migrations": [{ "tag": "v1", "new_sqlite_classes": ["SalaSinal"] }]
+		}
+	}
+}

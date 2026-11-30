@@ -1,0 +1,297 @@
+// Sinalização própria do NaveCast (o "aperto de mão" antes do vídeo): um Durable Object por
+// sala do estúdio. Fala o mesmo protocolo do servidor oficial "advanced" do VDO.Ninja
+// (github.com/steveseguin/websocket_server, vdoninja_advanced.js, AGPLv3), usado pelo
+// NaveCast com &wss2=. Só passa as mensagens de combinação (SDP/ICE): o vídeo e o som vão
+// direto entre os participantes ou pelo nosso TURN da Cloudflare.
+//
+// Licença AGPL-3.0-only (baseado em vdoninja_advanced.js, Copyright Steve Seguin; adaptação
+// para Durable Objects: Estúdios Nave). Código público: github.com/KOALLAN/nave-sinal
+// (ao mudar este arquivo ou o worker.js, publique lá também).
+//
+// Usa a hibernação de WebSockets da Cloudflare: com a sala parada, o objeto dorme e não custa.
+// Por isso nada fica só na memória: tudo de cada conexão vive no "anexo" do próprio socket
+// (u = id dado pelo servidor, s = streamID publicado, r = sala, d = diretor, w = streams esperados).
+
+var LIMITE_CONEXOES = 60; // por sala do estúdio (convidados, diretor, OBS, prévias, co-diretores)
+var LIMITE_MENSAGEM = 64 * 1024; // um SDP grande tem ~15 KB
+var LIMITE_ID = 200;
+
+function lerId(v) {
+	return typeof v === "string" ? v.trim().slice(0, LIMITE_ID) : "";
+}
+
+export class SalaSinal {
+	constructor(ctx) {
+		this.ctx = ctx;
+	}
+
+	async fetch(req) {
+		if (req.headers.get("Upgrade") !== "websocket") {
+			return new Response("NaveCast", { status: 426 });
+		}
+		if (this.abertos().length >= LIMITE_CONEXOES) {
+			return new Response("Sala cheia", { status: 429 });
+		}
+		var par = new WebSocketPair();
+		this.ctx.acceptWebSocket(par[1]);
+		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [] });
+		return new Response(null, { status: 101, webSocket: par[0] });
+	}
+
+	// ---------- estado (sempre lido dos sockets) ----------
+	abertos() {
+		return this.ctx.getWebSockets().filter(function (ws) {
+			return ws.readyState === 1;
+		});
+	}
+	dados(ws) {
+		return ws.deserializeAttachment() || {};
+	}
+	guardar(ws, a) {
+		ws.serializeAttachment(a);
+	}
+	porUuid(uuid) {
+		var self = this;
+		return (
+			this.abertos().find(function (ws) {
+				return self.dados(ws).u === uuid;
+			}) || null
+		);
+	}
+	porStream(streamID) {
+		var self = this;
+		return (
+			this.abertos().find(function (ws) {
+				return self.dados(ws).s === streamID;
+			}) || null
+		);
+	}
+	membros(sala) {
+		var self = this;
+		return this.abertos().filter(function (ws) {
+			return self.dados(ws).r === sala;
+		});
+	}
+	diretorDa(sala) {
+		var self = this;
+		return (
+			this.membros(sala).find(function (ws) {
+				return self.dados(ws).d;
+			}) || null
+		);
+	}
+	enviar(ws, obj) {
+		if (ws && ws.readyState === 1) {
+			try {
+				ws.send(typeof obj === "string" ? obj : JSON.stringify(obj));
+			} catch (e) {
+				try {
+					ws.close(1011, "erro");
+				} catch (e2) {}
+			}
+		}
+	}
+	avisarSala(sala, obj, menos) {
+		var texto = JSON.stringify(obj);
+		var self = this;
+		this.membros(sala).forEach(function (ws) {
+			if (ws !== menos) {
+				self.enviar(ws, texto);
+			}
+		});
+	}
+	esperar(ws, streamID) {
+		var a = this.dados(ws);
+		a.w = a.w || [];
+		if (a.w.indexOf(streamID) === -1) {
+			a.w.push(streamID);
+			if (a.w.length > 50) {
+				a.w.shift();
+			}
+			this.guardar(ws, a);
+		}
+	}
+
+	// ---------- mensagens ----------
+	async webSocketMessage(ws, bruto) {
+		if (typeof bruto !== "string" || bruto.length > LIMITE_MENSAGEM) {
+			return;
+		}
+		var msg;
+		try {
+			msg = JSON.parse(bruto);
+		} catch (e) {
+			return;
+		}
+		if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+			return;
+		}
+		var eu = this.dados(ws);
+		var self = this;
+
+		// mensagem para uma pessoa (oferta, resposta, candidatos): vai com o remetente verdadeiro
+		if (!msg.request) {
+			if (!msg.UUID) {
+				return;
+			}
+			var alvo = this.porUuid(msg.UUID);
+			if (!alvo) {
+				return;
+			}
+			msg.UUID = eu.u;
+			delete msg.from;
+			this.enviar(alvo, msg);
+			return;
+		}
+
+		if (msg.request === "play") {
+			var sid = lerId(msg.streamID);
+			if (!sid) {
+				return;
+			}
+			var dono = this.porStream(sid);
+			if (!dono) {
+				this.esperar(ws, sid);
+				return;
+			}
+			if (dono === ws) {
+				return;
+			}
+			var aDono = this.dados(dono);
+			if (aDono.r && aDono.r !== eu.r) {
+				this.esperar(ws, sid);
+				return;
+			}
+			this.enviar(dono, { request: "offerSDP", UUID: eu.u });
+			return;
+		}
+
+		if (msg.request === "seed") {
+			var meu = lerId(msg.streamID);
+			if (!meu) {
+				return;
+			}
+			if (eu.s && eu.s !== meu) {
+				this.enviar(ws, { request: "alert", message: "Stream ID cannot change on an existing connection." });
+				return;
+			}
+			var outro = this.porStream(meu);
+			if (outro && outro !== ws) {
+				this.enviar(ws, { request: "alert", message: "Stream ID is already in use." });
+				return;
+			}
+			eu.s = meu;
+			this.guardar(ws, eu);
+			if (eu.r) {
+				this.avisarSala(eu.r, { request: "videoaddedtoroom", UUID: eu.u, streamID: meu }, ws);
+			} else {
+				this.abertos().forEach(function (v) {
+					var a = self.dados(v);
+					if (a.w && a.w.indexOf(meu) !== -1) {
+						a.w = a.w.filter(function (x) {
+							return x !== meu;
+						});
+						self.guardar(v, a);
+						self.enviar(ws, { request: "offerSDP", UUID: a.u });
+					}
+				});
+			}
+			return;
+		}
+
+		if (msg.request === "joinroom") {
+			var sala = lerId(msg.roomid).toLowerCase();
+			if (!sala || eu.r) {
+				return;
+			}
+			var antes = this.membros(sala);
+			var diretor = this.diretorDa(sala);
+			var resposta = { request: "listing", list: [] };
+			var souDiretor = false;
+			if (msg.claim) {
+				if (!diretor) {
+					souDiretor = true;
+					resposta.claim = true;
+				} else {
+					resposta.claim = false;
+					resposta.director = this.dados(diretor).u;
+				}
+			} else if (diretor) {
+				resposta.director = this.dados(diretor).u;
+			}
+			antes.forEach(function (m) {
+				var a = self.dados(m);
+				var item = { UUID: a.u };
+				if (a.s) {
+					item.streamID = a.s;
+				}
+				resposta.list.push(item);
+			});
+			eu.r = sala;
+			eu.d = souDiretor;
+			this.guardar(ws, eu);
+			this.enviar(ws, resposta);
+			var aviso = { request: "someonejoined", UUID: eu.u };
+			if (souDiretor) {
+				aviso.director = true;
+			}
+			if (eu.s) {
+				aviso.streamID = eu.s;
+			}
+			antes.forEach(function (m) {
+				self.enviar(m, aviso);
+			});
+			return;
+		}
+
+		if (msg.request === "migrate") {
+			var alvoId = lerId(msg.target);
+			var destino = lerId(msg.roomid).toLowerCase();
+			if (!alvoId || !destino || !eu.r || !eu.d || alvoId === eu.u) {
+				return;
+			}
+			var alvoWs = this.porUuid(alvoId);
+			if (!alvoWs) {
+				return;
+			}
+			var aAlvo = this.dados(alvoWs);
+			if (aAlvo.r !== eu.r) {
+				return;
+			}
+			var noDestino = this.membros(destino);
+			var dirDestino = this.diretorDa(destino);
+			aAlvo.r = destino;
+			aAlvo.d = false;
+			this.guardar(alvoWs, aAlvo);
+			var visao = { request: "transferred", list: [] };
+			if (dirDestino) {
+				visao.director = this.dados(dirDestino).u;
+			}
+			noDestino.forEach(function (m) {
+				var a = self.dados(m);
+				var item = { UUID: a.u };
+				if (a.s) {
+					item.streamID = a.s;
+				}
+				visao.list.push(item);
+			});
+			this.enviar(alvoWs, visao);
+			noDestino.forEach(function (m) {
+				self.enviar(m, { request: "someonejoined", UUID: aAlvo.u, streamID: aAlvo.s || undefined });
+			});
+		}
+		// outros pedidos (ex.: "ping" do NaveCast) não precisam de resposta
+	}
+
+	async webSocketClose(ws, codigo) {
+		try {
+			ws.close(codigo === 1005 || codigo === 1006 ? 1000 : codigo, "tchau");
+		} catch (e) {}
+	}
+
+	async webSocketError(ws) {
+		try {
+			ws.close(1011, "erro");
+		} catch (e) {}
+	}
+}
