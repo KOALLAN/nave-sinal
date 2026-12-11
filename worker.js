@@ -13,21 +13,35 @@ var PODE_EMBUTIR_TESTE = PODE_EMBUTIR + " http://localhost:8787 http://127.0.0.1
 // "<sala>.<papel>.<expira em ms>.<assinatura>" (papel: d = painel que dirige, o = OBS,
 // c-<streamID> = convidado), selado pelo estúdio (worker/util.js selar, finalidade
 // "sinal:") com a chave HMAC que o estúdio guarda no KV (config:chave). Este worker só lê a
-// chave para conferir. No endereço de teste (EXIGIR_BILHETE diferente de "1") o bilhete vem do
-// estúdio local, com outra chave: confere só o formato e a validade.
-var chaveCache = null;
+// chave para conferir. No endereço de teste, o bilhete vem dos estúdios locais (cada um com a sua chave):
+// o segredo CHAVE_SINAL_TESTE guarda essas chaves, separadas por vírgula (ferramentas/chave-video-teste.mjs).
+// Desde 11/12/2026 a assinatura é sempre conferida (antes, o teste conferia só o formato e qualquer um usava a
+// sinalização de graça). Sem chave, ninguém entra.
+var chavesCache = null;
 var chaveEm = 0;
 
-async function chaveSelos(env) {
-	if (!chaveCache || Date.now() - chaveEm > 300000) {
-		var k = env.DADOS ? await env.DADOS.get("config:chave") : null;
-		if (!k) {
-			return null;
+// as chaves que valem: no teste, as do segredo CHAVE_SINAL_TESTE; em produção, a do KV do estúdio
+async function chavesSelos(env) {
+	if (!chavesCache || Date.now() - chaveEm > 300000) {
+		var lista = env.CHAVE_SINAL_TESTE
+			? String(env.CHAVE_SINAL_TESTE)
+					.split(",")
+					.map(function (x) {
+						return x.trim();
+					})
+					.filter(Boolean)
+			: [env.DADOS ? await env.DADOS.get("config:chave") : null].filter(Boolean);
+		if (!lista.length) {
+			return [];
 		}
-		chaveCache = await crypto.subtle.importKey("raw", new TextEncoder().encode(k), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+		chavesCache = await Promise.all(
+			lista.map(function (k) {
+				return crypto.subtle.importKey("raw", new TextEncoder().encode(k), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+			})
+		);
 		chaveEm = Date.now();
 	}
-	return chaveCache;
+	return chavesCache;
 }
 
 function bytesB64url(t) {
@@ -54,24 +68,26 @@ async function salaDoBilhete(env, bilhete) {
 		return null;
 	}
 	var corpo = base.slice(0, penultimo);
-	var m = corpo.match(/^(nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}).(d|o|c-nave[a-z0-9]{2,30})$/);
+	var m = corpo.match(/^(nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}).(d|o|c-nave[a-z0-9]{2,30})(?:\.([1-9][0-9]?))?$/);
 	if (!m) {
 		return null;
 	}
-	var quem = { sala: m[1], papel: m[2] };
-	if (env.EXIGIR_BILHETE !== "1") {
-		return quem;
-	}
-	var chave = await chaveSelos(env);
-	if (!chave) {
-		return null;
-	}
+	var quem = { sala: m[1], papel: m[2], pessoas: m[3] ? Number(m[3]) : 0 };
+	var chaves = await chavesSelos(env);
+	var assinatura;
 	try {
-		var ok = await crypto.subtle.verify("HMAC", chave, bytesB64url(bilhete.slice(ultimo + 1)), new TextEncoder().encode("sinal:" + base));
-		return ok ? quem : null;
+		assinatura = bytesB64url(bilhete.slice(ultimo + 1));
 	} catch (e) {
 		return null;
 	}
+	for (var i = 0; i < chaves.length; i++) {
+		try {
+			if (await crypto.subtle.verify("HMAC", chaves[i], assinatura, new TextEncoder().encode("sinal:" + base))) {
+				return quem;
+			}
+		} catch (e) {}
+	}
+	return null;
 }
 
 export default {
@@ -93,6 +109,7 @@ export default {
 			// o papel vem do bilhete conferido; o que o navegador mandar nesse cabeçalho é trocado
 			var h = new Headers(req.headers);
 			h.set("X-Nave-Papel", quem.papel);
+			h.set("X-Nave-Pessoas", String(quem.pessoas || 0));
 			return env.SINAL.get(env.SINAL.idFromName(quem.sala)).fetch(new Request(req.url, { method: req.method, headers: h }));
 		}
 		// navegação direta (barra de endereço, link, nova aba): não mostra nada daqui
@@ -105,7 +122,7 @@ export default {
 			return resp;
 		}
 		var h = new Headers(resp.headers);
-		h.set("Content-Security-Policy", "frame-ancestors " + (env.EXIGIR_BILHETE === "1" ? PODE_EMBUTIR : PODE_EMBUTIR_TESTE));
+		h.set("Content-Security-Policy", "frame-ancestors " + (env.AMBIENTE === "teste" ? PODE_EMBUTIR_TESTE : PODE_EMBUTIR));
 		h.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
 		h.set("X-Content-Type-Options", "nosniff");
 		h.set("Referrer-Policy", "no-referrer");

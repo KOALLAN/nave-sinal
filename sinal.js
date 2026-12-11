@@ -47,9 +47,25 @@ export class SalaSinal {
 		if (this.abertos().length >= LIMITE_CONEXOES) {
 			return new Response("Sala cheia", { status: 429 });
 		}
+		var papel = req.headers.get("X-Nave-Papel") || "o";
+		// limite de pessoas do plano do dono (vem no bilhete; conta o diretor): convidado novo além do
+		// limite não entra. O mesmo convidado reconectando (mesmo papel) não conta duas vezes.
+		var pessoas = Number(req.headers.get("X-Nave-Pessoas")) || 0;
+		if (pessoas > 0 && papel.indexOf("c-") === 0) {
+			var self = this;
+			var outros = {};
+			this.abertos().forEach(function (ws) {
+				var p = self.dados(ws).p || "";
+				if (p.indexOf("c-") === 0 && p !== papel) {
+					outros[p] = 1;
+				}
+			});
+			if (Object.keys(outros).length >= pessoas - 1) {
+				return new Response("Sala cheia", { status: 429 });
+			}
+		}
 		var par = new WebSocketPair();
 		this.ctx.acceptWebSocket(par[1]);
-		var papel = req.headers.get("X-Nave-Papel") || "o";
 		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [], p: papel });
 		return new Response(null, { status: 101, webSocket: par[0] });
 	}
@@ -194,6 +210,19 @@ export class SalaSinal {
 			if (eu.s && eu.s !== meu) {
 				this.enviar(ws, { request: "alert", message: "Stream ID cannot change on an existing connection." });
 				return;
+			}
+			// um convidado publica a câmera e, se quiser, a tela (cada uma numa conexão), mais uma de folga para a
+			// reconexão: com o mesmo convite, no máximo 3 conexões publicando (senão um convidado só viraria várias
+			// "pessoas" e passaria do limite do plano)
+			if (eu.p.indexOf("c-") === 0) {
+				var mesmos = this.abertos().filter(function (v) {
+					var a2 = self.dados(v);
+					return v !== ws && a2.p === eu.p && !!a2.s;
+				}).length;
+				if (mesmos >= 3) {
+					this.enviar(ws, { request: "alert", message: "Too many streams for this guest." });
+					return;
+				}
 			}
 			var outro = this.porStream(meu);
 			if (outro && outro !== ws) {
