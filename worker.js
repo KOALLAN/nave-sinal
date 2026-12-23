@@ -1,12 +1,12 @@
 // Porteiro da nossa cópia do VDO.Ninja (nave-video). Ela só funciona DENTRO do estúdio
-// (podcast.estudiosnave.com.br): quem digita o endereço no navegador, ou abre um arquivo dela
+// (podcast.estudiosnave.com.br ou app.navecast.com.br): quem digita o endereço no navegador, ou abre um arquivo dela
 // direto, vai para o site da Estúdios Nave. Nenhuma página dela pode ser aberta dentro de site alheio.
 
 export { SalaSinal } from "./sinal.js";
 
 var SITE = "https://www.estudiosnave.com.br/";
 // só o estúdio pode abrir o vídeo dentro dele; o estúdio local (localhost) só no endereço de teste
-var PODE_EMBUTIR = "'self' https://podcast.estudiosnave.com.br";
+var PODE_EMBUTIR = "'self' https://podcast.estudiosnave.com.br https://app.navecast.com.br";
 var PODE_EMBUTIR_TESTE = PODE_EMBUTIR + " http://localhost:8787 http://127.0.0.1:8787";
 
 // ---------- bilhete da sinalização ----------
