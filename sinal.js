@@ -18,6 +18,14 @@
 var LIMITE_CONEXOES = 60; // por sala do estúdio (convidados, diretor, OBS, prévias, co-diretores)
 var LIMITE_MENSAGEM = 64 * 1024; // um SDP grande tem ~15 KB
 var LIMITE_ID = 200;
+// Um convidado sozinho não ocupa a sala: ele usa a câmera, a tela e, por instantes, a conexão que caiu e ainda não fechou. Passou de
+// 6, fecha a mais velha dele. E as últimas 15 vagas são só do diretor e do OBS: quem dirige sempre consegue voltar
+var POR_CONVIDADO = 6;
+var VAGAS_DA_DIRECAO = 15;
+// combinar o vídeo com a sala cheia dá algumas centenas de mensagens. Acima disto em 10 segundos, a conexão do convidado é fechada
+var RITMO_MS = 10000;
+var RITMO_MENSAGENS = 2000;
+var RITMO_LETRAS = 4 * 1024 * 1024;
 
 // quem pode publicar qual streamID (o papel vem do bilhete)
 function podePublicar(papel, streamID) {
@@ -38,6 +46,7 @@ function lerId(v) {
 export class SalaSinal {
 	constructor(ctx) {
 		this.ctx = ctx;
+		this.ritmo = new Map(); // u -> { desde, n, letras }. Some se o objeto dormir, e aí não há enxurrada
 	}
 
 	async fetch(req) {
@@ -48,6 +57,12 @@ export class SalaSinal {
 			return new Response("Sala cheia", { status: 429 });
 		}
 		var papel = req.headers.get("X-Nave-Papel") || "o";
+		if (papel.indexOf("c-") === 0) {
+			this.fecharSobras(papel);
+			if (this.abertos().length >= LIMITE_CONEXOES - VAGAS_DA_DIRECAO) {
+				return new Response("Sala cheia", { status: 429 });
+			}
+		}
 		// limite de pessoas do plano do dono (vem no bilhete; conta o diretor): convidado novo além do
 		// limite não entra. O mesmo convidado reconectando (mesmo papel) não conta duas vezes.
 		var pessoas = Number(req.headers.get("X-Nave-Pessoas")) || 0;
@@ -66,8 +81,40 @@ export class SalaSinal {
 		}
 		var par = new WebSocketPair();
 		this.ctx.acceptWebSocket(par[1]);
-		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [], p: papel });
+		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [], p: papel, t: Date.now() });
 		return new Response(null, { status: 101, webSocket: par[0] });
+	}
+
+	// deixa lugar para a conexão nova deste convidado: as mais velhas dele saem
+	fecharSobras(papel) {
+		var self = this;
+		var dele = this.abertos()
+			.filter(function (ws) {
+				return self.dados(ws).p === papel;
+			})
+			.sort(function (a, b) {
+				return (self.dados(a).t || 0) - (self.dados(b).t || 0);
+			});
+		dele.slice(0, Math.max(0, dele.length - POR_CONVIDADO + 1)).forEach(function (ws) {
+			try {
+				ws.close(1008, "outra conexao");
+			} catch (e) {}
+		});
+	}
+	// esta conexão de convidado está mandando mensagem demais?
+	demais(eu, letras) {
+		if (String(eu.p).indexOf("c-") !== 0) {
+			return false;
+		}
+		var agora = Date.now();
+		var r = this.ritmo.get(eu.u);
+		if (!r || agora - r.desde > RITMO_MS) {
+			r = { desde: agora, n: 0, letras: 0 };
+			this.ritmo.set(eu.u, r);
+		}
+		r.n++;
+		r.letras += letras;
+		return r.n > RITMO_MENSAGENS || r.letras > RITMO_LETRAS;
 	}
 
 	// ---------- estado (sempre lido dos sockets) ----------
@@ -146,6 +193,13 @@ export class SalaSinal {
 
 	// ---------- mensagens ----------
 	async webSocketMessage(ws, bruto) {
+		var eu = this.dados(ws);
+		if (this.demais(eu, bruto.length || bruto.byteLength || 0)) {
+			try {
+				ws.close(1008, "mensagens demais");
+			} catch (e) {}
+			return;
+		}
 		if (typeof bruto !== "string" || bruto.length > LIMITE_MENSAGEM) {
 			return;
 		}
@@ -158,7 +212,6 @@ export class SalaSinal {
 		if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
 			return;
 		}
-		var eu = this.dados(ws);
 		var self = this;
 
 		// mensagem para uma pessoa (oferta, resposta, candidatos): vai com o remetente verdadeiro
@@ -333,6 +386,7 @@ export class SalaSinal {
 	}
 
 	async webSocketClose(ws, codigo) {
+		this.ritmo.delete(this.dados(ws).u);
 		try {
 			ws.close(codigo === 1005 || codigo === 1006 ? 1000 : codigo, "tchau");
 		} catch (e) {}
