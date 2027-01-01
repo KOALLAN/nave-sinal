@@ -26,6 +26,8 @@ var VAGAS_DA_DIRECAO = 15;
 var RITMO_MS = 10000;
 var RITMO_MENSAGENS = 2000;
 var RITMO_LETRAS = 4 * 1024 * 1024;
+// alguém ficou de fora: o painel é avisado no máximo a cada 20 s (quem ficou de fora tenta de novo sozinho)
+var AVISO_CHEIA_MS = 20000;
 
 // quem pode publicar qual streamID (o papel vem do bilhete)
 function podePublicar(papel, streamID) {
@@ -46,6 +48,7 @@ function lerId(v) {
 export class SalaSinal {
 	constructor(ctx) {
 		this.ctx = ctx;
+		this.cheiaEm = 0; // último aviso de sala cheia ao painel
 		this.ritmo = new Map(); // u -> { desde, n, letras }. Some se o objeto dormir, e aí não há enxurrada
 	}
 
@@ -76,12 +79,33 @@ export class SalaSinal {
 				}
 			});
 			if (Object.keys(outros).length >= pessoas - 1) {
-				return new Response("Sala cheia", { status: 429 });
+				return this.salaCheia(pessoas);
 			}
 		}
 		var par = new WebSocketPair();
 		this.ctx.acceptWebSocket(par[1]);
 		par[1].serializeAttachment({ u: crypto.randomUUID(), s: "", r: "", d: false, w: [], p: papel, t: Date.now() });
+		return new Response(null, { status: 101, webSocket: par[0] });
+	}
+
+	// A sala está no limite do plano. Recusar a conexão com um erro não conta à página o motivo (o navegador esconde), e a pessoa lia
+	// que a internet dela podia ser o problema. Então abre, diz e fecha: não conta como conexão nem ocupa lugar. O painel também fica
+	// sabendo. O motor repassa "alert" para a página (js/adaptadores/vdoninja.js, evento "salaCheia")
+	salaCheia(pessoas) {
+		var texto = JSON.stringify({ request: "alert", message: "NaveCast: sala cheia " + pessoas });
+		var par = new WebSocketPair();
+		par[1].accept();
+		par[1].send(texto);
+		par[1].close(1000, "sala cheia");
+		if (Date.now() - this.cheiaEm > AVISO_CHEIA_MS) {
+			this.cheiaEm = Date.now();
+			var self = this;
+			this.abertos().forEach(function (ws) {
+				if (self.dados(ws).p === "d") {
+					self.enviar(ws, texto);
+				}
+			});
+		}
 		return new Response(null, { status: 101, webSocket: par[0] });
 	}
 
