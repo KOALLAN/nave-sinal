@@ -11,7 +11,7 @@ var PODE_EMBUTIR_TESTE = PODE_EMBUTIR + " http://localhost:8787 http://127.0.0.1
 
 // ---------- bilhete da sinalização ----------
 // "<sala>.<papel>.<expira em ms>.<assinatura>" (papel: d = painel que dirige, o = OBS,
-// c-<streamID> = convidado), selado pelo estúdio (worker/util.js selar, finalidade
+// c-<streamID> = convidado, h-<streamID> = quem faz a live só pelo celular, r-<streamID> = o repasse da câmera dele), selado pelo estúdio (worker/util.js selar, finalidade
 // "sinal:") com a chave HMAC que o estúdio guarda no KV (config:chave). Este worker só lê a
 // chave para conferir. No endereço de teste, o bilhete vem dos estúdios locais (cada um com a sua chave):
 // o segredo CHAVE_SINAL_TESTE guarda essas chaves, separadas por vírgula (ferramentas/chave-video-teste.mjs).
@@ -68,7 +68,7 @@ async function salaDoBilhete(env, bilhete) {
 		return null;
 	}
 	var corpo = base.slice(0, penultimo);
-	var m = corpo.match(/^(nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}).(d|o|c-nave[a-z0-9]{2,30})(?:\.([1-9][0-9]?))?$/);
+	var m = corpo.match(/^(nv_[a-z0-9-]{3,32}_[a-z0-9]{6,32}).(d|o|[chr]-nave[a-z0-9]{2,30})(?:\.([1-9][0-9]?))?$/);
 	if (!m) {
 		return null;
 	}

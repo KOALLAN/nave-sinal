@@ -11,9 +11,12 @@
 // Usa a hibernação de WebSockets da Cloudflare: com a sala parada, o objeto dorme e não custa.
 // Por isso nada fica só na memória: tudo de cada conexão vive no "anexo" do próprio socket
 // (u = id dado pelo servidor, s = streamID publicado, r = sala, d = diretor, w = streams esperados,
-// p = papel do bilhete: "d" painel que dirige, "o" OBS, "c-<streamID>" convidado).
+// p = papel do bilhete: "d" painel que dirige, "o" OBS, "c-<streamID>" convidado, "h-<streamID>" quem faz a live só pelo
+// celular, "r-<streamID>" o repasse da câmera dele, na nuvem).
 // Regras do papel: só "d" vira diretor (claim) e move pessoas (migrate); o OBS não publica; o
 // convidado só publica o streamID do passe dele (com o sufixo de 6 do NaveCast, se vier).
+// Live só pelo celular: a câmera sai do celular uma vez só. O "h-" é visto pelo painel e pelo programa; a máquina da live
+// publica a mesma câmera de novo, com o mesmo streamID, e só os convidados recebem essa (ver enxerga).
 
 var LIMITE_CONEXOES = 60; // por sala do estúdio (convidados, diretor, OBS, prévias, co-diretores)
 var LIMITE_MENSAGEM = 64 * 1024; // um SDP grande tem ~15 KB
@@ -34,11 +37,30 @@ function podePublicar(papel, streamID) {
 	if (papel === "d") {
 		return true;
 	}
-	if (!papel || papel.indexOf("c-") !== 0) {
+	if (!/^[chr]-/.test(papel || "")) {
 		return false; // OBS ("o") só assiste
 	}
 	var sid = papel.slice(2);
 	return streamID === sid || (streamID.indexOf(sid) === 0 && /^[A-Za-z0-9]{6}$/.test(streamID.slice(sid.length)));
+}
+
+// quem enxerga quem na sala (dono = papel de quem publica ou entrou; de = papel de quem olha)
+function enxerga(de, dono) {
+	var a = String(de || "").slice(0, 2);
+	var b = String(dono || "").slice(0, 2);
+	if (a === "r-") {
+		return false; // o repasse só manda
+	}
+	if (b === "h-") {
+		return a === "d" || a === "o"; // os convidados recebem o repasse
+	}
+	if (b === "r-") {
+		return a === "c-";
+	}
+	return true;
+}
+function ehRepasse(papel) {
+	return String(papel || "").indexOf("r-") === 0;
 }
 
 function lerId(v) {
@@ -60,9 +82,10 @@ export class SalaSinal {
 			return new Response("Sala cheia", { status: 429 });
 		}
 		var papel = req.headers.get("X-Nave-Papel") || "o";
-		if (papel.indexOf("c-") === 0) {
+		if (/^[chr]-/.test(papel)) {
 			this.fecharSobras(papel);
-			if (this.abertos().length >= LIMITE_CONEXOES - VAGAS_DA_DIRECAO) {
+			// quem faz a live pelo celular e o repasse dele usam as vagas da direção
+			if (papel.indexOf("c-") === 0 && this.abertos().length >= LIMITE_CONEXOES - VAGAS_DA_DIRECAO) {
 				return new Response("Sala cheia", { status: 429 });
 			}
 		}
@@ -127,7 +150,7 @@ export class SalaSinal {
 	}
 	// esta conexão de convidado está mandando mensagem demais?
 	demais(eu, letras) {
-		if (String(eu.p).indexOf("c-") !== 0) {
+		if (!/^[ch]-/.test(String(eu.p))) {
 			return false;
 		}
 		var agora = Date.now();
@@ -161,11 +184,13 @@ export class SalaSinal {
 			}) || null
 		);
 	}
-	porStream(streamID) {
+	// serve(papel): só as conexões com um papel que sirva. A mesma câmera pode estar em duas: a do celular e a do repasse
+	porStream(streamID, serve) {
 		var self = this;
 		return (
 			this.abertos().find(function (ws) {
-				return self.dados(ws).s === streamID;
+				var a = self.dados(ws);
+				return a.s === streamID && serve(a.p);
 			}) || null
 		);
 	}
@@ -194,11 +219,12 @@ export class SalaSinal {
 			}
 		}
 	}
-	avisarSala(sala, obj, menos) {
+	// de: papel de quem é o assunto do aviso (só recebe quem o enxerga)
+	avisarSala(sala, obj, menos, de) {
 		var texto = JSON.stringify(obj);
 		var self = this;
 		this.membros(sala).forEach(function (ws) {
-			if (ws !== menos) {
+			if (ws !== menos && enxerga(self.dados(ws).p, de)) {
 				self.enviar(ws, texto);
 			}
 		});
@@ -258,7 +284,9 @@ export class SalaSinal {
 			if (!sid) {
 				return;
 			}
-			var dono = this.porStream(sid);
+			var dono = this.porStream(sid, function (p) {
+				return enxerga(eu.p, p);
+			});
 			if (!dono) {
 				this.esperar(ws, sid);
 				return;
@@ -291,7 +319,7 @@ export class SalaSinal {
 			// um convidado publica a câmera e, se quiser, a tela (cada uma numa conexão), mais uma de folga para a
 			// reconexão: com o mesmo convite, no máximo 3 conexões publicando (senão um convidado só viraria várias
 			// "pessoas" e passaria do limite do plano)
-			if (eu.p.indexOf("c-") === 0) {
+			if (/^[chr]-/.test(eu.p)) {
 				var mesmos = this.abertos().filter(function (v) {
 					var a2 = self.dados(v);
 					return v !== ws && a2.p === eu.p && !!a2.s;
@@ -301,7 +329,9 @@ export class SalaSinal {
 					return;
 				}
 			}
-			var outro = this.porStream(meu);
+			var outro = this.porStream(meu, function (p) {
+				return ehRepasse(p) === ehRepasse(eu.p);
+			});
 			if (outro && outro !== ws) {
 				this.enviar(ws, { request: "alert", message: "Stream ID is already in use." });
 				return;
@@ -309,11 +339,11 @@ export class SalaSinal {
 			eu.s = meu;
 			this.guardar(ws, eu);
 			if (eu.r) {
-				this.avisarSala(eu.r, { request: "videoaddedtoroom", UUID: eu.u, streamID: meu }, ws);
+				this.avisarSala(eu.r, { request: "videoaddedtoroom", UUID: eu.u, streamID: meu }, ws, eu.p);
 			} else {
 				this.abertos().forEach(function (v) {
 					var a = self.dados(v);
-					if (a.w && a.w.indexOf(meu) !== -1) {
+					if (a.w && a.w.indexOf(meu) !== -1 && enxerga(a.p, eu.p)) {
 						a.w = a.w.filter(function (x) {
 							return x !== meu;
 						});
@@ -342,11 +372,14 @@ export class SalaSinal {
 					resposta.claim = false;
 					resposta.director = this.dados(diretor).u;
 				}
-			} else if (diretor) {
+			} else if (diretor && !ehRepasse(eu.p)) {
 				resposta.director = this.dados(diretor).u;
 			}
 			antes.forEach(function (m) {
 				var a = self.dados(m);
+				if (!enxerga(eu.p, a.p)) {
+					return;
+				}
 				var item = { UUID: a.u };
 				if (a.s) {
 					item.streamID = a.s;
@@ -365,7 +398,9 @@ export class SalaSinal {
 				aviso.streamID = eu.s;
 			}
 			antes.forEach(function (m) {
-				self.enviar(m, aviso);
+				if (enxerga(self.dados(m).p, eu.p)) {
+					self.enviar(m, aviso);
+				}
 			});
 			return;
 		}
@@ -381,7 +416,7 @@ export class SalaSinal {
 				return;
 			}
 			var aAlvo = this.dados(alvoWs);
-			if (aAlvo.r !== eu.r) {
+			if (aAlvo.r !== eu.r || ehRepasse(aAlvo.p)) {
 				return;
 			}
 			var noDestino = this.membros(destino);
@@ -395,6 +430,9 @@ export class SalaSinal {
 			}
 			noDestino.forEach(function (m) {
 				var a = self.dados(m);
+				if (!enxerga(aAlvo.p, a.p)) {
+					return;
+				}
 				var item = { UUID: a.u };
 				if (a.s) {
 					item.streamID = a.s;
@@ -403,7 +441,9 @@ export class SalaSinal {
 			});
 			this.enviar(alvoWs, visao);
 			noDestino.forEach(function (m) {
-				self.enviar(m, { request: "someonejoined", UUID: aAlvo.u, streamID: aAlvo.s || undefined });
+				if (enxerga(self.dados(m).p, aAlvo.p)) {
+					self.enviar(m, { request: "someonejoined", UUID: aAlvo.u, streamID: aAlvo.s || undefined });
+				}
 			});
 		}
 		// outros pedidos (ex.: "ping" do NaveCast) não precisam de resposta
